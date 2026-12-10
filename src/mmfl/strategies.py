@@ -57,10 +57,21 @@ def _cross_entropy(probs: np.ndarray, y: np.ndarray) -> float:
 
 
 def local_update(
-    model: LateFusionModel, client: ClientData, strategy: str, cfg: TrainConfig
+    model: LateFusionModel,
+    client: ClientData,
+    strategy: str,
+    cfg: TrainConfig,
+    rng: np.random.Generator | None = None,
 ) -> LocalResult:
-    """Full-batch gradient descent from `model`, updating only the active heads."""
+    """Gradient descent from `model`, updating only the active heads (T-07).
+
+    Each of `cfg.local_steps` steps uses a mini-batch of `min(cfg.batch_size, n)` distinct
+    samples drawn with `rng.choice` (T-30); `batch_size=None` is full batch and draws nothing.
+    The returned loss is on the client's full data, not on the batch (T-09).
+    """
     _check_strategy(strategy)
+    if cfg.batch_size is not None and rng is None:
+        raise ValueError("rng is required when cfg.batch_size is set")
     heads = _active_heads(client, strategy)
     n = len(client.y)
     if n == 0 or not heads:
@@ -69,12 +80,22 @@ def local_update(
     onehot = np.eye(b_a.shape[0])[client.y]
     for _ in range(cfg.local_steps):
         current = LateFusionModel(w_a, b_a, w_b, b_b)
-        grad = (_softmax(_logits(current, client, heads)) - onehot) / n
+        if cfg.batch_size is None:
+            batch = client
+            target = onehot
+        else:
+            idx = rng.choice(n, min(cfg.batch_size, n), replace=False)
+            batch = ClientData(
+                client.client_id, client.has_a, client.has_b,
+                client.x_a[idx], client.x_b[idx], client.y[idx],
+            )
+            target = onehot[idx]
+        grad = (_softmax(_logits(current, batch, heads)) - target) / len(batch.y)
         if "a" in heads:
-            w_a = w_a - cfg.learning_rate * (client.x_a.T @ grad)
+            w_a = w_a - cfg.learning_rate * (batch.x_a.T @ grad)
             b_a = b_a - cfg.learning_rate * grad.sum(axis=0)
         if "b" in heads:
-            w_b = w_b - cfg.learning_rate * (client.x_b.T @ grad)
+            w_b = w_b - cfg.learning_rate * (batch.x_b.T @ grad)
             b_b = b_b - cfg.learning_rate * grad.sum(axis=0)
     local = LateFusionModel(w_a, b_a, w_b, b_b)
     loss = _cross_entropy(_softmax(_logits(local, client, heads)), client.y)

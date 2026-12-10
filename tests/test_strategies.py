@@ -28,13 +28,17 @@ def _ce(model, client, heads):
     return float(-logp[np.arange(len(client.y)), client.y].mean())
 
 
+def _rng(seed=0):
+    return np.random.default_rng(seed)
+
+
 def test_strategies_constant():
     assert STRATEGIES == ("fedavg", "modality_aware")
 
 
 def test_one_step_from_zero_model_matches_hand_computed_gradient():
     c = _client(0, True, True)
-    cfg = TrainConfig(local_steps=1, learning_rate=0.1)
+    cfg = TrainConfig(local_steps=1, learning_rate=0.1, batch_size=None)  # full batch
     res = local_update(init_model(DA, DB, K), c, "fedavg", cfg)
     onehot = np.eye(K)[c.y]
     g = (np.full((len(c.y), K), 1 / K) - onehot) / len(c.y)
@@ -46,9 +50,75 @@ def test_one_step_from_zero_model_matches_hand_computed_gradient():
     assert res.loss == pytest.approx(_ce(res.model, c, {"a", "b"}))
 
 
+def _batch_gradient_step(c, idx, lr, model):
+    """Hand-computed full-softmax gradient of one mini-batch step, both heads active."""
+    logits = c.x_a[idx] @ model.w_a + model.b_a + c.x_b[idx] @ model.w_b + model.b_b
+    z = np.exp(logits - logits.max(axis=1, keepdims=True))
+    g = (z / z.sum(axis=1, keepdims=True) - np.eye(K)[c.y[idx]]) / len(idx)
+    return LateFusionModel(
+        model.w_a - lr * c.x_a[idx].T @ g, model.b_a - lr * g.sum(axis=0),
+        model.w_b - lr * c.x_b[idx].T @ g, model.b_b - lr * g.sum(axis=0),
+    )
+
+
+def test_minibatch_step_uses_rng_choice_of_batch_size_distinct_indices():  # T-30
+    c = _client(0, True, True)
+    cfg = TrainConfig(local_steps=2, learning_rate=0.1, batch_size=2)
+    res = local_update(init_model(DA, DB, K), c, "fedavg", cfg, _rng(7))
+    ref_rng = _rng(7)
+    model = init_model(DA, DB, K)
+    for _ in range(2):  # one draw per local step, from the same generator
+        idx = ref_rng.choice(len(c.y), 2, replace=False)
+        model = _batch_gradient_step(c, idx, 0.1, model)
+    for name in ("w_a", "b_a", "w_b", "b_b"):
+        np.testing.assert_allclose(getattr(res.model, name), getattr(model, name), atol=1e-12)
+
+
+def test_loss_and_n_samples_refer_to_full_client_data_not_the_batch():  # T-09, T-08
+    c = _client(0, True, True)
+    res = local_update(init_model(DA, DB, K), c, "fedavg", TrainConfig(batch_size=2), _rng(3))
+    assert res.n_samples == 12
+    assert res.loss == pytest.approx(_ce(res.model, c, {"a", "b"}))
+
+
+def test_batch_size_none_is_full_batch_and_needs_no_rng():
+    c = _client(0, True, True)
+    cfg = TrainConfig(batch_size=None, local_steps=3)
+    a = local_update(init_model(DA, DB, K), c, "fedavg", cfg)
+    b = local_update(init_model(DA, DB, K), c, "fedavg", cfg, _rng(1))
+    np.testing.assert_array_equal(a.model.w_a, b.model.w_a)
+
+
+def test_batch_size_set_without_rng_is_rejected():
+    with pytest.raises(ValueError):
+        local_update(init_model(DA, DB, K), _client(0, True, True), "fedavg", TrainConfig())
+
+
+def test_client_smaller_than_batch_trains_on_all_its_samples():
+    c = _client(0, True, True, n=3)
+    big = local_update(init_model(DA, DB, K), c, "fedavg", TrainConfig(batch_size=10), _rng(2))
+    full = local_update(init_model(DA, DB, K), c, "fedavg", TrainConfig(batch_size=None))
+    np.testing.assert_allclose(big.model.w_a, full.model.w_a, atol=1e-12)
+
+
+def test_same_batch_draws_give_same_result_for_both_strategies_on_a_both_holder():
+    c = _client(0, True, True)
+    f = local_update(init_model(DA, DB, K), c, "fedavg", TrainConfig(), _rng(5))
+    m = local_update(init_model(DA, DB, K), c, "modality_aware", TrainConfig(), _rng(5))
+    np.testing.assert_array_equal(f.model.w_a, m.model.w_a)
+    np.testing.assert_array_equal(f.model.b_b, m.model.b_b)
+
+
+def test_different_rng_gives_different_minibatch_update():
+    c = _client(0, True, True)
+    a = local_update(init_model(DA, DB, K), c, "fedavg", TrainConfig(), _rng(1))
+    b = local_update(init_model(DA, DB, K), c, "fedavg", TrainConfig(), _rng(2))
+    assert not np.array_equal(a.model.w_a, b.model.w_a)
+
+
 def test_fedavg_trains_absent_head_bias_on_zero_input_but_not_its_weights():
     c = _client(4, True, False)  # only A
-    res = local_update(init_model(DA, DB, K), c, "fedavg", TrainConfig())
+    res = local_update(init_model(DA, DB, K), c, "fedavg", TrainConfig(), _rng())
     assert res.heads == frozenset({"a", "b"})
     assert res.model.b_b.any()  # bias of the absent head moves (T-05)
     assert not res.model.w_b.any()  # zero input -> zero weight gradient
@@ -57,39 +127,39 @@ def test_fedavg_trains_absent_head_bias_on_zero_input_but_not_its_weights():
 def test_modality_aware_updates_only_present_heads_and_ignores_absent_one():
     start = init_model(DA, DB, K)
     c = _client(4, True, False)
-    res = local_update(start, c, "modality_aware", TrainConfig())
+    res = local_update(start, c, "modality_aware", TrainConfig(), _rng())
     assert res.heads == frozenset({"a"})
     np.testing.assert_array_equal(res.model.w_b, start.w_b)
     np.testing.assert_array_equal(res.model.b_b, start.b_b)
     assert res.model.w_a.any() and res.model.b_a.any()
     assert res.loss == pytest.approx(_ce(res.model, c, {"a"}))
-    both = local_update(start, _client(0, True, True), "modality_aware", TrainConfig())
+    both = local_update(start, _client(0, True, True), "modality_aware", TrainConfig(), _rng())
     assert both.heads == frozenset({"a", "b"})
 
 
 def test_local_update_is_deterministic_does_not_mutate_input_and_reduces_loss():
     start = init_model(DA, DB, K)
     c = _client(0, True, True)
-    r1 = local_update(start, c, "fedavg", TrainConfig())
-    r2 = local_update(start, c, "fedavg", TrainConfig())
+    r1 = local_update(start, c, "fedavg", TrainConfig(), _rng())
+    r2 = local_update(start, c, "fedavg", TrainConfig(), _rng())
     np.testing.assert_array_equal(r1.model.w_a, r2.model.w_a)
     assert not start.w_a.any() and not start.b_a.any()
     assert r1.loss < np.log(K)
-    more = local_update(start, c, "fedavg", TrainConfig(local_steps=50))
+    more = local_update(start, c, "fedavg", TrainConfig(local_steps=50), _rng())
     assert more.loss < r1.loss
 
 
 def test_local_update_on_empty_client_returns_model_unchanged():
     c = ClientData(0, True, True, np.zeros((0, DA)), np.zeros((0, DB)), np.zeros(0, dtype=np.int64))
     start = init_model(DA, DB, K)
-    res = local_update(start, c, "fedavg", TrainConfig())
+    res = local_update(start, c, "fedavg", TrainConfig(), _rng())
     assert res.n_samples == 0
     np.testing.assert_array_equal(res.model.w_a, start.w_a)
 
 
 def test_unknown_strategy_is_rejected():
     with pytest.raises(ValueError):
-        local_update(init_model(DA, DB, K), _client(0, True, True), "nope", TrainConfig())
+        local_update(init_model(DA, DB, K), _client(0, True, True), "nope", TrainConfig(), _rng())
     with pytest.raises(ValueError):
         aggregate([], "nope", init_model(DA, DB, K))
 

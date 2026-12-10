@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -33,8 +35,16 @@ SKEW_LEVELS = (
 NOISE_LEVELS = (("0%", 0), ("25%", 25), ("50%", 50), ("75%", 75))
 
 
+SEED_COUNT = 5
+
+
+def seeds_for(seed: int) -> tuple[int, ...]:
+    """The five seeds a run covers: S, S+1, ..., S+4 (T-29)."""
+    return tuple(range(seed, seed + SEED_COUNT))
+
+
 def _dataset(seed: int) -> Dataset:
-    """The run's one base dataset (T-20): same seed, same arrays, whichever study asks."""
+    """The seed's one base dataset (T-20): same seed, same arrays, whichever study asks."""
     return make_dataset(DataConfig(), np.random.default_rng([seed, 0]))
 
 
@@ -44,13 +54,14 @@ def _iid_clients(dataset: Dataset, seed: int) -> list[ClientData]:
 
 
 def _records(
-    key: str, setting: str, strategy: str, history: TrainingHistory
+    key: str, setting: str, strategy: str, seed: int, history: TrainingHistory
 ) -> list[RoundRecord]:
     return [
         RoundRecord(
             key,
             setting,
             strategy,
+            seed,
             r + 1,
             float(history.acc_both[r]),
             float(history.acc_only_a[r]),
@@ -61,18 +72,38 @@ def _records(
     ]
 
 
-def _run_both_strategies(
-    key: str, setting: str, clients: list[ClientData], dataset: Dataset, cfg: TrainConfig
-) -> list[RoundRecord]:
-    """Both strategies get the very same client list and dataset (T-20)."""
+@dataclass(frozen=True)
+class _SeedData:
+    """One seed's base dataset and the client list of every setting (T-20, T-29)."""
+
+    seed: int
+    dataset: Dataset
+    clients: dict[str, list[ClientData]]
+
+
+def _run_settings(
+    key: str, settings: Sequence[str], data: Sequence[_SeedData], cfg: TrainConfig
+) -> tuple[RoundRecord, ...]:
+    """Records ordered settings x strategies x seeds x rounds (T-29). Both strategies of a
+    setting and seed get the very same client list, dataset and batch draws (T-20, T-30)."""
     records: list[RoundRecord] = []
-    for strategy in STRATEGIES:
-        records.extend(_records(key, setting, strategy, run_federated(clients, dataset, strategy, cfg)))
-    return records
+    for setting in settings:
+        for strategy in STRATEGIES:
+            for d in data:
+                history = run_federated(d.clients[setting], d.dataset, strategy, cfg, seed=d.seed)
+                records.extend(_records(key, setting, strategy, d.seed, history))
+    return tuple(records)
 
 
-def _size_range(clients: list[ClientData]) -> str:
-    sizes = [len(c.y) for c in clients]
+def _check_seeds(seeds: Sequence[int]) -> tuple[int, ...]:
+    seeds = tuple(seeds)
+    if not seeds:
+        raise ValueError("seeds must not be empty")
+    return seeds
+
+
+def _size_range(data: Sequence[_SeedData], setting: str) -> str:
+    sizes = [len(c.y) for d in data for c in d.clients[setting]]
     return f"{min(sizes)}–{max(sizes)}"
 
 
@@ -89,15 +120,19 @@ def _common_setup(dataset: Dataset, cfg: TrainConfig) -> list[str]:
     ]
 
 
-def run_missing_modalities(seed: int, cfg: TrainConfig) -> CaseStudyResult:
+def run_missing_modalities(seeds: Sequence[int], cfg: TrainConfig) -> CaseStudyResult:
     """Case study 1: IID labels, the 4/3/3 modality mix, no noise (T-21)."""
     key = "missing_modalities"
-    dataset = _dataset(seed)
-    clients = _iid_clients(dataset, seed)
+    seeds = _check_seeds(seeds)
+    data = []
+    for s in seeds:
+        ds = _dataset(s)
+        data.append(_SeedData(s, ds, {"baseline": _iid_clients(ds, s)}))
     setup = "\n".join(
-        _common_setup(dataset, cfg)
+        _common_setup(data[0].dataset, cfg)
         + [
-            f"- Train samples per client: {_size_range(clients)} (min–max), IID labels",
+            f"- Train samples per client: {_size_range(data, 'baseline')} "
+            "(min–max over all seeds), IID labels",
             "- Varied: which modalities a client holds; every test input is scored with both "
             "modalities, only A and only B",
         ]
@@ -108,37 +143,45 @@ def run_missing_modalities(seed: int, cfg: TrainConfig) -> CaseStudyResult:
         setup,
         ("baseline",),
         "per_round",
-        tuple(_run_both_strategies(key, "baseline", clients, dataset, cfg)),
+        seeds,
+        _run_settings(key, ("baseline",), data, cfg),
     )
 
 
-def run_non_iid(seed: int, cfg: TrainConfig) -> CaseStudyResult:
-    """Case study 2: label skew from IID to extreme, partition i from rng [seed, 2, i] (T-22)."""
+def run_non_iid(seeds: Sequence[int], cfg: TrainConfig) -> CaseStudyResult:
+    """Case study 2: label skew from IID to extreme, partition i from rng [s, 2, i] (T-22)."""
     key = "non_iid_labels"
-    dataset = _dataset(seed)
-    records: list[RoundRecord] = []
-    levels: list[str] = []
-    for i, (name, alpha, alpha_text) in enumerate(SKEW_LEVELS):
-        parts = partition_dirichlet(
-            dataset.y_train, N_CLIENTS, alpha, np.random.default_rng([seed, 2, i])
-        )
-        clients = build_clients(dataset, parts)
-        empty = sum(1 for c in clients if len(c.y) == 0)
+    seeds = _check_seeds(seeds)
+    data = []
+    for s in seeds:
+        ds = _dataset(s)
+        clients = {
+            name: build_clients(
+                ds,
+                partition_dirichlet(ds.y_train, N_CLIENTS, alpha, np.random.default_rng([s, 2, i])),
+            )
+            for i, (name, alpha, _) in enumerate(SKEW_LEVELS)
+        }
+        data.append(_SeedData(s, ds, clients))
+    levels = []
+    for name, _, alpha_text in SKEW_LEVELS:
+        empty = sum(1 for d in data for c in d.clients[name] if len(c.y) == 0)
         levels.append(
-            f"  - {name}: Dirichlet α = {alpha_text}; clients hold {_size_range(clients)} "
-            f"train samples (min–max)" + (f"; {empty} empty" if empty else "")
+            f"  - {name}: Dirichlet α = {alpha_text}; clients hold {_size_range(data, name)} "
+            "train samples (min–max over all seeds)"
+            + (f"; {empty} empty (counted over all seeds)" if empty else "")
         )
-        records.extend(_run_both_strategies(key, name, clients, dataset, cfg))
     setup = "\n".join(
-        _common_setup(dataset, cfg)
+        _common_setup(data[0].dataset, cfg)
         + [
             "- Varied: label skew, from IID to extreme, as a Dirichlet α per setting "
             "(smaller α means stronger skew); clients with no samples sit out the round",
             *levels,
         ]
     )
+    settings = tuple(level[0] for level in SKEW_LEVELS)
     return CaseStudyResult(
-        key, "Non-IID labels", setup, tuple(level[0] for level in SKEW_LEVELS), "sweep", tuple(records)
+        key, "Non-IID labels", setup, settings, "sweep", seeds, _run_settings(key, settings, data, cfg)
     )
 
 
@@ -154,46 +197,62 @@ def _count_noisy(share_percent: int, n_holders: int) -> int:
     return (share_percent * n_holders * 2 + 100) // 200
 
 
-def run_noisy_modality(seed: int, cfg: TrainConfig) -> CaseStudyResult:
+def run_noisy_modality(seeds: Sequence[int], cfg: TrainConfig) -> CaseStudyResult:
     """Case study 3: modality B gets 3x-signal-std noise on 0/25/50/75 % of the B-holders (T-23)."""
     key = "noisy_modality"
-    dataset = _dataset(seed)
-    base = _iid_clients(dataset, seed)
-    signal_std = dataset.x_b_train.std(axis=0)
-    n_holders = sum(1 for c in base if c.has_b)
-    records: list[RoundRecord] = []
-    levels: list[str] = []
-    for name, pct in NOISE_LEVELS:
-        k = _count_noisy(pct, n_holders)
-        clients = add_modality_noise(base, noisy_client_ids(seed, k), NOISE_FACTOR, signal_std, seed)
-        levels.append(f"  - {name}: {k} of {n_holders} clients holding B have the noisy modality")
-        records.extend(_run_both_strategies(key, name, clients, dataset, cfg))
+    seeds = _check_seeds(seeds)
+    data = []
+    n_holders = sum(1 for _, has_b in CLIENT_MIX if has_b)
+    for s in seeds:
+        ds = _dataset(s)
+        base = _iid_clients(ds, s)
+        signal_std = ds.x_b_train.std(axis=0)
+        clients = {
+            name: add_modality_noise(
+                base,
+                noisy_client_ids(s, _count_noisy(pct, n_holders)),
+                NOISE_FACTOR,
+                signal_std,
+                s,
+            )
+            for name, pct in NOISE_LEVELS
+        }
+        data.append(_SeedData(s, ds, clients))
+    levels = [
+        f"  - {name}: {_count_noisy(pct, n_holders)} of {n_holders} clients holding B "
+        "have the noisy modality"
+        for name, pct in NOISE_LEVELS
+    ]
     setup = "\n".join(
-        _common_setup(dataset, cfg)
+        _common_setup(data[0].dataset, cfg)
         + [
-            f"- Train samples per client: {_size_range(base)} (min–max), IID labels",
+            f"- Train samples per client: {_size_range(data, '0%')} "
+            "(min–max over all seeds), IID labels",
             f"- Noise: Gaussian noise on modality B with std = {NOISE_FACTOR:g}× its signal std "
             "(per-feature std of the clean modality B training features); the noisy clients "
-            "are nested, each larger share contains the smaller ones",
+            "are nested, each larger share contains the smaller ones; which clients are noisy "
+            "varies with the seed",
             "- Varied: share of the clients holding B that have the noisy modality "
             "(count rounded half up)",
             *levels,
         ]
     )
+    settings = tuple(n for n, _ in NOISE_LEVELS)
     return CaseStudyResult(
-        key, "Noisy modality", setup, tuple(n for n, _ in NOISE_LEVELS), "sweep", tuple(records)
+        key, "Noisy modality", setup, settings, "sweep", seeds, _run_settings(key, settings, data, cfg)
     )
 
 
 def run_all(seed: int, out_dir: Path) -> list[CaseStudyResult]:
-    """Run the three case studies and write CSVs, plots and report.md into out_dir."""
+    """Run the three case studies on seeds S..S+4 and write CSVs, plots and report.md into out_dir."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)  # fail on a bad out_dir before training
     cfg = TrainConfig()
+    seeds = seeds_for(seed)
     results = [
-        run_missing_modalities(seed, cfg),
-        run_non_iid(seed, cfg),
-        run_noisy_modality(seed, cfg),
+        run_missing_modalities(seeds, cfg),
+        run_non_iid(seeds, cfg),
+        run_noisy_modality(seeds, cfg),
     ]
     write_outputs(results, out_dir, seed, cfg)
     return results
