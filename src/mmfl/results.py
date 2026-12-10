@@ -9,6 +9,7 @@ from __future__ import annotations
 import csv
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 
 CSV_COLUMNS = (
     "case_study",
@@ -22,7 +23,7 @@ CSV_COLUMNS = (
 )
 
 STRATEGY_ORDER = ("fedavg", "modality_aware")
-STRATEGY_NAMES = {"fedavg": "FedAvg", "modality_aware": "Modality-aware"}
+STRATEGY_NAMES = MappingProxyType({"fedavg": "FedAvg", "modality_aware": "Modality-aware"})
 
 _TIE_THRESHOLD = 0.01  # T-19: smaller accuracy gaps are reported as "about the same"
 
@@ -102,10 +103,6 @@ def _same(a: float, b: float) -> bool:
     return round(abs(a - b), 9) < _TIE_THRESHOLD
 
 
-def _differs(a: float, b: float) -> bool:
-    return not _same(a, b)
-
-
 def _fused_vs_best_single(record: RoundRecord) -> str:
     best = max(record.acc_only_a, record.acc_only_b)
     best_name = "only A" if record.acc_only_a >= record.acc_only_b else "only B"
@@ -143,13 +140,14 @@ def _single_modality_clauses(fed: RoundRecord, mod: RoundRecord) -> list[str]:
         ("only A", fed.acc_only_a, mod.acc_only_a),
         ("only B", fed.acc_only_b, mod.acc_only_b),
     ):
-        if _differs(f, m):
-            if f > m:
-                clauses.append(f"{STRATEGY_NAMES['fedavg']} is ahead on {label} ({f:.3f} vs {m:.3f})")
-            else:
-                clauses.append(
-                    f"{STRATEGY_NAMES['modality_aware']} is ahead on {label} ({m:.3f} vs {f:.3f})"
-                )
+        if _same(f, m):
+            continue
+        if f > m:
+            clauses.append(f"{STRATEGY_NAMES['fedavg']} is ahead on {label} ({f:.3f} vs {m:.3f})")
+        else:
+            clauses.append(
+                f"{STRATEGY_NAMES['modality_aware']} is ahead on {label} ({m:.3f} vs {f:.3f})"
+            )
     return clauses
 
 
@@ -157,12 +155,16 @@ def write_finding(result: CaseStudyResult) -> str:
     """Generate the 2-3 sentence finding from round-30 numbers only (T-19)."""
     finals = final_records(result)
     by_cell = {(r.setting, r.strategy): r for r in finals}
-    if result.plot_kind == "sweep" and len(result.settings) < 2:
+    sweep = result.plot_kind == "sweep"
+    if sweep and len(result.settings) < 2:
         raise ValueError("a sweep needs at least two settings to describe a change")
 
+    first, last = result.settings[0], result.settings[-1]
+    compare_at = last if sweep else first
+    fed = by_cell[(compare_at, "fedavg")]
+    mod = by_cell[(compare_at, "modality_aware")]
     sentences: list[str] = []
-    if result.plot_kind == "sweep":
-        first, last = result.settings[0], result.settings[-1]
+    if sweep:
         parts = []
         for strategy in STRATEGY_ORDER:
             a = by_cell[(first, strategy)].acc_both
@@ -173,21 +175,14 @@ def write_finding(result: CaseStudyResult) -> str:
         sentences.append(
             f"From the {first} to the {last} setting, acc both {parts[0]} and {parts[1]}"
         )
-        compare_at = last
         prefix = f"At the {last} setting, "
     else:
-        round_no = finals[0].round
-        compare_at = result.settings[0]
-        fed = by_cell[(compare_at, "fedavg")]
-        mod = by_cell[(compare_at, "modality_aware")]
         sentences.append(
-            f"At round {round_no}, {_fused_vs_best_single(fed)}; "
+            f"At round {finals[0].round}, {_fused_vs_best_single(fed)}; "
             f"{_fused_vs_best_single(mod)}"
         )
         prefix = ""
 
-    fed = by_cell[(compare_at, "fedavg")]
-    mod = by_cell[(compare_at, "modality_aware")]
     sentences.append(_leader_sentence(fed.acc_both, mod.acc_both, "acc both", prefix))
     clauses = _single_modality_clauses(fed, mod)
     if clauses:
