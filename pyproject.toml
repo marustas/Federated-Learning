@@ -5,6 +5,9 @@ description = "Case studies in multimodal federated learning (simulation)"
 requires-python = ">=3.12"
 dependencies = ["numpy>=2.1", "matplotlib>=3.9"]
 
+[project.scripts]
+mmfl = "mmfl.cli:main"
+
 [dependency-groups]
 dev = ["pytest>=8"]
 
