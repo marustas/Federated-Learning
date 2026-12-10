@@ -257,3 +257,19 @@ def test_finding_sweep_needs_two_settings():
 
 def test_finding_is_deterministic():
     assert write_finding(missing()) == write_finding(missing())
+
+
+def test_results_module_imports_only_the_standard_library():  # architecture DTO note, T-13
+    import ast
+    import sys
+
+    import mmfl.results as module
+
+    tree = ast.parse(Path(module.__file__).read_text())
+    roots = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            roots.update(a.name.split(".")[0] for a in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            roots.add(node.module.split(".")[0])
+    assert roots <= set(sys.stdlib_module_names), roots
