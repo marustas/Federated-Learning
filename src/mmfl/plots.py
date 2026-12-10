@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import MappingProxyType
 
 import matplotlib
 
@@ -25,7 +26,7 @@ _INPUTS = (
     ("acc_only_a", "Only A", "#D55E00"),
     ("acc_only_b", "Only B", "#009E73"),
 )
-_LINESTYLES = {"fedavg": "-", "modality_aware": "--"}
+_LINESTYLES = MappingProxyType({"fedavg": "-", "modality_aware": "--"})
 _DPI = 100
 
 
@@ -49,6 +50,20 @@ def build_figure(result: CaseStudyResult) -> Figure:
     return fig
 
 
+def _plot_strategy(ax, x: list[int], rows: list[RoundRecord], strategy: str, **style) -> None:
+    """One line per input type for one strategy: colour = input, line style = strategy (T-16)."""
+    for attr, label, colour in _INPUTS:
+        ax.plot(
+            x,
+            [getattr(r, attr) for r in rows],
+            color=colour,
+            linestyle=_LINESTYLES[strategy],
+            linewidth=2,
+            label=f"{label}, {STRATEGY_NAMES[strategy]}",
+            **style,
+        )
+
+
 def _draw_per_round(ax, result: CaseStudyResult) -> None:
     setting = result.settings[0]
     for strategy in STRATEGY_ORDER:
@@ -56,15 +71,7 @@ def _draw_per_round(ax, result: CaseStudyResult) -> None:
             (r for r in result.records if r.setting == setting and r.strategy == strategy),
             key=lambda r: r.round,
         )
-        for attr, label, colour in _INPUTS:
-            ax.plot(
-                [r.round for r in rows],
-                [getattr(r, attr) for r in rows],
-                color=colour,
-                linestyle=_LINESTYLES[strategy],
-                linewidth=2,
-                label=f"{label}, {STRATEGY_NAMES[strategy]}",
-            )
+        _plot_strategy(ax, [r.round for r in rows], rows, strategy)
     ax.set_xlabel("Round")
 
 
@@ -72,17 +79,8 @@ def _draw_sweep(ax, result: CaseStudyResult) -> None:
     finals = final_records(result)
     positions = list(range(len(result.settings)))
     for strategy in STRATEGY_ORDER:
-        rows: list[RoundRecord] = [r for r in finals if r.strategy == strategy]
-        for attr, label, colour in _INPUTS:
-            ax.plot(
-                positions,
-                [getattr(r, attr) for r in rows],
-                color=colour,
-                linestyle=_LINESTYLES[strategy],
-                marker="o",
-                linewidth=2,
-                label=f"{label}, {STRATEGY_NAMES[strategy]}",
-            )
+        rows = [r for r in finals if r.strategy == strategy]
+        _plot_strategy(ax, positions, rows, strategy, marker="o")
     ax.set_xticks(positions, labels=list(result.settings))
     ax.set_xlabel("Setting")
 
