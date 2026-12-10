@@ -16,8 +16,8 @@ from mmfl.results import (  # noqa: E402
     STRATEGY_NAMES,
     STRATEGY_ORDER,
     CaseStudyResult,
-    RoundRecord,
-    final_records,
+    final_stats,
+    metric_by_round,
 )
 
 # Colour = input type (colour-blind safe palette), line style = strategy.
@@ -28,6 +28,9 @@ _INPUTS = (
 )
 _LINESTYLES = MappingProxyType({"fedavg": "-", "modality_aware": "--"})
 _DPI = 100
+_BAND_ALPHA = 0.15  # T-35
+_CAPSIZE = 3  # T-35
+_DODGE = 0.08  # T-35: FedAvg at x - 0.08, modality-aware at x + 0.08
 
 
 def build_figure(result: CaseStudyResult) -> Figure:
@@ -37,50 +40,62 @@ def build_figure(result: CaseStudyResult) -> Figure:
     if result.plot_kind == "per_round" and len(result.settings) != 1:
         raise ValueError("a per_round plot needs exactly one setting")
 
-    fig, ax = plt.subplots(figsize=(7.5, 5.0))
+    headline = f"{result.title}: mean ± std over {len(result.seeds)} seeds"
     if result.plot_kind == "per_round":
-        _draw_per_round(ax, result)
+        fig, axes = plt.subplots(1, 2, figsize=(11.0, 5.0), sharey=True)
+        for ax, strategy in zip(axes, STRATEGY_ORDER):
+            _draw_per_round(ax, result, strategy)
+        fig.suptitle(headline)
     else:
+        fig, ax = plt.subplots(figsize=(7.5, 5.0))
         _draw_sweep(ax, result)
-    ax.set_ylabel("Accuracy")
-    ax.set_ylim(0.0, 1.0)
-    ax.grid(True, alpha=0.3)
-    ax.set_title(result.title)
-    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.16), ncol=2, frameon=False)
+        ax.set_title(headline)
+        axes = [ax]
+    axes[0].set_ylabel("Accuracy")
+    for ax in axes:
+        ax.set_ylim(0.0, 1.0)
+        ax.grid(True, alpha=0.3)
+        ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.16), ncol=2, frameon=False)
     return fig
 
 
-def _plot_strategy(ax, x: list[int], rows: list[RoundRecord], strategy: str, **style) -> None:
-    """One line per input type for one strategy: colour = input, line style = strategy (T-16)."""
-    for attr, label, colour in _INPUTS:
-        ax.plot(
-            x,
-            [getattr(r, attr) for r in rows],
-            color=colour,
-            linestyle=_LINESTYLES[strategy],
-            linewidth=2,
-            label=f"{label}, {STRATEGY_NAMES[strategy]}",
-            **style,
-        )
-
-
-def _draw_per_round(ax, result: CaseStudyResult) -> None:
+def _draw_per_round(ax, result: CaseStudyResult, strategy: str) -> None:
+    """Mean over seeds per round as a line with a +-1 std band, one colour per input type."""
     setting = result.settings[0]
-    for strategy in STRATEGY_ORDER:
-        rows = sorted(
-            (r for r in result.records if r.setting == setting and r.strategy == strategy),
-            key=lambda r: r.round,
+    ax.set_title(STRATEGY_NAMES[strategy])
+    for metric, label, colour in _INPUTS:
+        means, stds = metric_by_round(result, setting, strategy, metric)
+        rounds = list(range(1, len(means) + 1))
+        ax.plot(rounds, means, color=colour, linestyle=_LINESTYLES[strategy], linewidth=2, label=label)
+        ax.fill_between(
+            rounds,
+            [m - d for m, d in zip(means, stds)],
+            [m + d for m, d in zip(means, stds)],
+            color=colour,
+            alpha=_BAND_ALPHA,
+            linewidth=0,
         )
-        _plot_strategy(ax, [r.round for r in rows], rows, strategy)
     ax.set_xlabel("Round")
 
 
 def _draw_sweep(ax, result: CaseStudyResult) -> None:
-    finals = final_records(result)
+    """Round-30 mean with +-1 std error bars per setting, strategies dodged side by side."""
+    stats = final_stats(result)
     positions = list(range(len(result.settings)))
-    for strategy in STRATEGY_ORDER:
-        rows = [r for r in finals if r.strategy == strategy]
-        _plot_strategy(ax, positions, rows, strategy, marker="o")
+    for strategy, offset in zip(STRATEGY_ORDER, (-_DODGE, _DODGE)):
+        rows = [r for r in stats if r.strategy == strategy]
+        for metric, label, colour in _INPUTS:
+            ax.errorbar(
+                [p + offset for p in positions],
+                [getattr(r, f"{metric}_mean") for r in rows],
+                yerr=[getattr(r, f"{metric}_std") for r in rows],
+                color=colour,
+                linestyle=_LINESTYLES[strategy],
+                linewidth=2,
+                marker="o",
+                capsize=_CAPSIZE,
+                label=f"{label}, {STRATEGY_NAMES[strategy]}",
+            )
     ax.set_xticks(positions, labels=list(result.settings))
     ax.set_xlabel("Setting")
 
