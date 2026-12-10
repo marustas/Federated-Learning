@@ -7,6 +7,9 @@ Standard library only: reporting never imports fl-core. Case-study modules build
 from __future__ import annotations
 
 import csv
+import math
+import statistics
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -15,6 +18,7 @@ CSV_COLUMNS = (
     "case_study",
     "setting",
     "strategy",
+    "seed",
     "round",
     "acc_both",
     "acc_only_a",
@@ -33,6 +37,7 @@ class RoundRecord:
     case_study: str
     setting: str
     strategy: str
+    seed: int
     round: int
     acc_both: float
     acc_only_a: float
@@ -47,7 +52,37 @@ class CaseStudyResult:
     setup: str
     settings: tuple[str, ...]
     plot_kind: str
+    seeds: tuple[int, ...]
     records: tuple[RoundRecord, ...]
+
+
+@dataclass(frozen=True)
+class FinalStats:
+    """Round-30 mean and sample std over the seeds for one setting and strategy (T-32)."""
+
+    setting: str
+    strategy: str
+    n_seeds: int
+    acc_both_mean: float
+    acc_only_a_mean: float
+    acc_only_b_mean: float
+    acc_both_std: float
+    acc_only_a_std: float
+    acc_only_b_std: float
+
+
+@dataclass(frozen=True)
+class PairedGap:
+    """modality_aware - fedavg on a metric at round 30, paired by seed (T-33)."""
+
+    setting: str
+    metric: str
+    mean_gap: float
+    se: float
+    leader: str | None  # "fedavg" / "modality_aware" when |mean_gap| > 2 x se, else None
+
+
+METRICS = ("acc_both", "acc_only_a", "acc_only_b")
 
 
 def write_csv(result: CaseStudyResult, path: Path) -> None:
@@ -61,6 +96,7 @@ def write_csv(result: CaseStudyResult, path: Path) -> None:
                     r.case_study,
                     r.setting,
                     r.strategy,
+                    f"{r.seed:d}",
                     f"{r.round:d}",
                     f"{r.acc_both:.6f}",
                     f"{r.acc_only_a:.6f}",
@@ -70,33 +106,121 @@ def write_csv(result: CaseStudyResult, path: Path) -> None:
             )
 
 
-def final_records(result: CaseStudyResult) -> list[RoundRecord]:
-    """Last-round records, one per setting and strategy: settings order, FedAvg first."""
+def _index(result: CaseStudyResult) -> dict[tuple[str, str, int, int], RoundRecord]:
+    """Records keyed by (setting, strategy, seed, round); every setting x strategy x seed of
+    ``result.seeds`` must have the same rounds 1..last, else ValueError (T-32)."""
     if not result.records:
         raise ValueError(f"case study {result.key!r} has no records")
-    last_round = max(r.round for r in result.records)
-    by_cell: dict[tuple[str, str], RoundRecord] = {}
+    if not result.seeds:
+        raise ValueError(f"case study {result.key!r} has no seeds")
+    index: dict[tuple[str, str, int, int], RoundRecord] = {}
     for r in result.records:
-        if r.round != last_round:
-            continue
         if r.setting not in result.settings:
             raise ValueError(
                 f"record setting {r.setting!r} is not in settings {result.settings!r}"
             )
         if r.strategy not in STRATEGY_ORDER:
             raise ValueError(f"unknown strategy {r.strategy!r}")
-        by_cell[(r.setting, r.strategy)] = r
-    ordered: list[RoundRecord] = []
+        if r.seed not in result.seeds:
+            raise ValueError(f"record seed {r.seed} is not in seeds {result.seeds!r}")
+        index[(r.setting, r.strategy, r.seed, r.round)] = r
+    last_round = max(r.round for r in result.records)
     for setting in result.settings:
         for strategy in STRATEGY_ORDER:
-            record = by_cell.get((setting, strategy))
-            if record is None:
-                raise ValueError(
-                    f"case study {result.key!r} has no round-{last_round} record for "
-                    f"setting {setting!r}, strategy {strategy!r}"
-                )
-            ordered.append(record)
-    return ordered
+            for seed in result.seeds:
+                for rnd in range(1, last_round + 1):
+                    if (setting, strategy, seed, rnd) not in index:
+                        raise ValueError(
+                            f"case study {result.key!r} has no record for setting {setting!r}, "
+                            f"strategy {strategy!r}, seed {seed}, round {rnd}"
+                        )
+    return index
+
+
+def _last_round(result: CaseStudyResult) -> int:
+    return max(r.round for r in result.records)
+
+
+def final_records(result: CaseStudyResult) -> list[RoundRecord]:
+    """Last-round records, one per setting, strategy and seed: settings order, FedAvg first,
+    seeds in ``result.seeds`` order."""
+    index = _index(result)
+    last = _last_round(result)
+    return [
+        index[(setting, strategy, seed, last)]
+        for setting in result.settings
+        for strategy in STRATEGY_ORDER
+        for seed in result.seeds
+    ]
+
+
+def _mean_std(values: Sequence[float]) -> tuple[float, float]:
+    """fmean and sample std (n - 1); std is 0.0 for one value (T-32)."""
+    return statistics.fmean(values), (statistics.stdev(values) if len(values) > 1 else 0.0)
+
+
+def metric_by_round(
+    result: CaseStudyResult, setting: str, strategy: str, metric: str
+) -> tuple[list[float], list[float]]:
+    """Per round 1..last: mean and sample std over the seeds of one metric (T-32, plots)."""
+    if metric not in METRICS:
+        raise ValueError(f"unknown metric {metric!r}; expected one of {METRICS!r}")
+    index = _index(result)
+    if setting not in result.settings:
+        raise ValueError(f"unknown setting {setting!r}; expected one of {result.settings!r}")
+    means, stds = [], []
+    for rnd in range(1, _last_round(result) + 1):
+        mean, std = _mean_std(
+            [getattr(index[(setting, strategy, seed, rnd)], metric) for seed in result.seeds]
+        )
+        means.append(mean)
+        stds.append(std)
+    return means, stds
+
+
+def final_stats(result: CaseStudyResult) -> list[FinalStats]:
+    """One FinalStats per setting x strategy: settings order, FedAvg first (T-32)."""
+    finals = final_records(result)
+    n = len(result.seeds)
+    stats: list[FinalStats] = []
+    for i in range(0, len(finals), n):
+        group = finals[i : i + n]
+        mean_std = {m: _mean_std([getattr(r, m) for r in group]) for m in METRICS}
+        stats.append(
+            FinalStats(
+                setting=group[0].setting,
+                strategy=group[0].strategy,
+                n_seeds=n,
+                acc_both_mean=mean_std["acc_both"][0],
+                acc_only_a_mean=mean_std["acc_only_a"][0],
+                acc_only_b_mean=mean_std["acc_only_b"][0],
+                acc_both_std=mean_std["acc_both"][1],
+                acc_only_a_std=mean_std["acc_only_a"][1],
+                acc_only_b_std=mean_std["acc_only_b"][1],
+            )
+        )
+    return stats
+
+
+def paired_gap(result: CaseStudyResult, setting: str, metric: str) -> PairedGap:
+    """Paired-by-seed gap modality_aware - fedavg at round 30 and its verdict (T-33)."""
+    if metric not in METRICS:
+        raise ValueError(f"unknown metric {metric!r}; expected one of {METRICS!r}")
+    if setting not in result.settings:
+        raise ValueError(f"unknown setting {setting!r}; expected one of {result.settings!r}")
+    finals = final_records(result)
+    by_cell = {(r.setting, r.strategy, r.seed): r for r in finals}
+    gaps = [
+        getattr(by_cell[(setting, "modality_aware", seed)], metric)
+        - getattr(by_cell[(setting, "fedavg", seed)], metric)
+        for seed in result.seeds
+    ]
+    mean_gap, std = _mean_std(gaps)
+    se = std / math.sqrt(len(gaps))
+    leader = None
+    if len(gaps) > 1 and round(abs(mean_gap) - 2 * se, 9) > 0:
+        leader = "modality_aware" if mean_gap > 0 else "fedavg"
+    return PairedGap(setting=setting, metric=metric, mean_gap=mean_gap, se=se, leader=leader)
 
 
 def _same(a: float, b: float) -> bool:
