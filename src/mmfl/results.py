@@ -106,6 +106,10 @@ def write_csv(result: CaseStudyResult, path: Path) -> None:
             )
 
 
+def _last_round(result: CaseStudyResult) -> int:
+    return max(r.round for r in result.records)
+
+
 def _index(result: CaseStudyResult) -> dict[tuple[str, str, int, int], RoundRecord]:
     """Records keyed by (setting, strategy, seed, round); every setting x strategy x seed of
     ``result.seeds`` must have the same rounds 1..last, else ValueError (T-32)."""
@@ -124,7 +128,7 @@ def _index(result: CaseStudyResult) -> dict[tuple[str, str, int, int], RoundReco
         if r.seed not in result.seeds:
             raise ValueError(f"record seed {r.seed} is not in seeds {result.seeds!r}")
         index[(r.setting, r.strategy, r.seed, r.round)] = r
-    last_round = max(r.round for r in result.records)
+    last_round = _last_round(result)
     for setting in result.settings:
         for strategy in STRATEGY_ORDER:
             for seed in result.seeds:
@@ -135,10 +139,6 @@ def _index(result: CaseStudyResult) -> dict[tuple[str, str, int, int], RoundReco
                             f"strategy {strategy!r}, seed {seed}, round {rnd}"
                         )
     return index
-
-
-def _last_round(result: CaseStudyResult) -> int:
-    return max(r.round for r in result.records)
 
 
 def final_records(result: CaseStudyResult) -> list[RoundRecord]:
@@ -257,8 +257,9 @@ def _sweep_change(result: CaseStudyResult, stats: list[FinalStats], strategy: st
     return f"{_change(first, last)} for {STRATEGY_NAMES[strategy]} ({detail})"
 
 
-def _mean_std_text(mean: float, std: float) -> str:
-    return f"{mean:.3f} ± {std:.3f}"
+def _stat_text(stats: FinalStats, metric: str) -> str:
+    """``mean ± std`` of one metric, as in the results table."""
+    return f"{getattr(stats, f'{metric}_mean'):.3f} ± {getattr(stats, f'{metric}_std'):.3f}"
 
 
 def _gap_evidence(gap: PairedGap) -> str:
@@ -290,18 +291,16 @@ def write_finding(result: CaseStudyResult) -> str:
             f"From the {first} to the {last} setting, mean acc both {parts[0]} and {parts[1]}"
         )
     else:
-        last_round = max(r.round for r in result.records)
         fed, mod = (by_cell[(result.settings[0], s)] for s in STRATEGY_ORDER)
         first_sentence = (
-            f"At round {last_round} (mean over {n} seeds), {_fused_vs_best_single(fed)}; "
+            f"At round {_last_round(result)} (mean over {n} seeds), {_fused_vs_best_single(fed)}; "
             f"{_fused_vs_best_single(mod)}"
         )
 
     setting = _largest_gap_setting(result)
     fed, mod = by_cell[(setting, "fedavg")], by_cell[(setting, "modality_aware")]
     gap = paired_gap(result, setting, "acc_both")
-    fed_text = _mean_std_text(fed.acc_both_mean, fed.acc_both_std)
-    mod_text = _mean_std_text(mod.acc_both_mean, mod.acc_both_std)
+    fed_text, mod_text = _stat_text(fed, "acc_both"), _stat_text(mod, "acc_both")
     if gap.leader == "fedavg":
         verdict = f"{fed_name} is ahead of {mod_name} ({fed_text} vs {mod_text}"
     elif gap.leader == "modality_aware":
@@ -319,14 +318,11 @@ def write_finding(result: CaseStudyResult) -> str:
         single = paired_gap(result, setting, metric)
         if single.leader is None:
             continue
-        ahead, other = (
-            (fed, mod) if single.leader == "fedavg" else (mod, fed)
-        )
-        ahead_text = _mean_std_text(getattr(ahead, f"{metric}_mean"), getattr(ahead, f"{metric}_std"))
-        other_text = _mean_std_text(getattr(other, f"{metric}_mean"), getattr(other, f"{metric}_std"))
+        ahead, other = (fed, mod) if single.leader == "fedavg" else (mod, fed)
         clauses.append(
             f"{STRATEGY_NAMES[single.leader]} is ahead on {label} "
-            f"({ahead_text} vs {other_text}; {_gap_evidence(single)})"
+            f"({_stat_text(ahead, metric)} vs {_stat_text(other, metric)}; "
+            f"{_gap_evidence(single)})"
         )
     if clauses:
         sentences.append(f"At the {setting} setting, " + " and ".join(clauses))
