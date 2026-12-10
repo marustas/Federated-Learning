@@ -42,6 +42,8 @@ def test_seed_defaults_to_42(monkeypatch, tmp_path):
         ["run-all"],  # --out is required
         ["run-all", "--out", "x", "--seed", "abc"],
         ["run-all", "--out", "x", "--seed", "-1"],
+        ["run-all", "--out", ""],  # empty --out would write into the cwd
+        ["run-all", "--out", "  "],
         [],  # no subcommand
         ["nonsense"],
     ],
