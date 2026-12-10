@@ -9,7 +9,7 @@ import numpy as np
 from mmfl.clients import ClientData
 from mmfl.data import Dataset
 from mmfl.model import init_model, predict
-from mmfl.strategies import STRATEGIES, aggregate, local_update
+from mmfl.strategies import _check_strategy, aggregate, local_update
 
 
 @dataclass(frozen=True)
@@ -40,8 +40,7 @@ class TrainingHistory:
 def run_federated(
     clients: list[ClientData], dataset: Dataset, strategy: str, cfg: TrainConfig
 ) -> TrainingHistory:
-    if strategy not in STRATEGIES:
-        raise ValueError(f"unknown strategy {strategy!r}; expected one of {STRATEGIES}")
+    _check_strategy(strategy)
     participants = [c for c in clients if len(c.y) > 0]
     if not participants:
         raise ValueError("no client holds any training samples")
