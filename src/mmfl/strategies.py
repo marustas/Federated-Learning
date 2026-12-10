@@ -92,18 +92,14 @@ def aggregate(
     modality_aware: each head over the participants holding it, else the previous value."""
     _check_strategy(strategy)
     participants = [r for r in results if r.n_samples > 0]
-    params: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    params: dict[str, np.ndarray] = {}
     for head in _HEADS:
-        holders = [
-            r for r in participants if strategy == "fedavg" or head in r.heads
-        ]
-        w_name, b_name = f"w_{head}", f"b_{head}"
-        if not holders:
-            params[head] = (getattr(previous, w_name), getattr(previous, b_name))
-            continue
+        holders = [r for r in participants if strategy == "fedavg" or head in r.heads]
         weights = np.array([r.n_samples for r in holders], dtype=np.float64)
-        params[head] = (
-            _weighted_mean([getattr(r.model, w_name) for r in holders], weights),
-            _weighted_mean([getattr(r.model, b_name) for r in holders], weights),
-        )
-    return LateFusionModel(params["a"][0], params["a"][1], params["b"][0], params["b"][1])
+        for name in (f"w_{head}", f"b_{head}"):
+            params[name] = (
+                _weighted_mean([getattr(r.model, name) for r in holders], weights)
+                if holders
+                else getattr(previous, name)
+            )
+    return LateFusionModel(**params)
