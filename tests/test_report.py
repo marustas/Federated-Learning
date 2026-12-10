@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import dataclasses
 import re
+import statistics
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,32 +13,43 @@ from mmfl.report import render_report, write_outputs
 from mmfl.results import CSV_COLUMNS, CaseStudyResult, RoundRecord
 
 STRATEGIES = ("fedavg", "modality_aware")
-CFG = SimpleNamespace(rounds=30, local_steps=5, learning_rate=0.1)
+CFG = SimpleNamespace(rounds=30, local_steps=1, learning_rate=0.1, batch_size=2)
+OFFSETS = (-0.02, -0.01, 0.0, 0.01, 0.02)
+SD = statistics.stdev(OFFSETS)
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
 
-def make_result(key: str, title: str, settings: tuple[str, ...], plot_kind: str, setup: str) -> CaseStudyResult:
+def make_result(
+    key: str, title: str, settings: tuple[str, ...], plot_kind: str, setup: str, first_seed: int = 42
+) -> CaseStudyResult:
+    """Seed s of five adds a spread of OFFSETS to every round-30 value; round r scales it by r/30."""
+    seeds = tuple(range(first_seed, first_seed + 5))
     records = []
     for i, setting in enumerate(settings):
         for j, strategy in enumerate(STRATEGIES):
-            for r in range(1, 31):
-                base = 0.85 - 0.05 * i - 0.01 * j
-                records.append(
-                    RoundRecord(key, setting, strategy, r, base * r / 30, (base - 0.2) * r / 30,
-                                (base - 0.18) * r / 30, 2.0 - r / 30)
-                )
-    return CaseStudyResult(key, title, setup, settings, plot_kind, tuple(records))
+            for seed, off in zip(seeds, OFFSETS):
+                base = 0.85 - 0.05 * i - 0.01 * j + off
+                for r in range(1, 31):
+                    records.append(
+                        RoundRecord(key, setting, strategy, seed, r, base * r / 30, (base - 0.2) * r / 30,
+                                    (base - 0.18) * r / 30, 2.0 - r / 30)
+                    )
+    return CaseStudyResult(key, title, setup, settings, plot_kind, seeds, tuple(records))
 
 
 @pytest.fixture
 def results() -> list[CaseStudyResult]:
+    return build_results()
+
+
+def build_results(first_seed: int = 42) -> list[CaseStudyResult]:
     return [
         make_result("missing_modalities", "Missing modalities", ("baseline",), "per_round",
-                    "- 10 clients: 4 hold both modalities, 3 only A, 3 only B"),
+                    "- 10 clients: 4 hold both modalities, 3 only A, 3 only B", first_seed),
         make_result("non_iid_labels", "Non-IID labels", ("IID", "mild", "strong", "extreme"), "sweep",
-                    "- Dirichlet alpha: IID 100, mild 1.0, strong 0.3, extreme 0.1"),
+                    "- Dirichlet alpha: IID 100, mild 1.0, strong 0.3, extreme 0.1", first_seed),
         make_result("noisy_modality", "Noisy modality", ("0%", "25%", "50%", "75%"), "sweep",
-                    "- Noise std on modality B: 3x its signal std"),
+                    "- Noise std on modality B: 3x its signal std", first_seed),
     ]
 
 
@@ -52,12 +64,38 @@ def test_report_header_has_run_parameters_and_definitions(results):  # AC-03, T-
     report = render_report(results, 42, CFG)
     assert report.startswith("# Multimodal FL case studies\n")
     head = report.split("\n## ")[0]
-    for needle in ("Seed: 42", "Rounds: 30", "Local steps per round: 5", "Learning rate: 0.1"):
+    for needle in (
+        "Seeds: 42, 43, 44, 45, 46", "Rounds: 30", "Local steps per round: 1",
+        "Batch size: 2", "Learning rate: 0.1",
+    ):
         assert needle in head
+    assert "Seed: 42" not in head
+    assert re.search(r"every case study, setting and strategy.*each seed.*same settings", head, re.S | re.I)
+    assert "round 30" in head and "mean ± std over the seeds" in head
     assert re.search(r"FedAvg: .*zeros.*averaged over all", head)
     assert re.search(r"Modality-aware: .*only over the clients that hold that modality.*sample", head)
     assert "late fusion" in head.lower()
     assert "head" in head.lower() and "logits" in head.lower()
+
+
+def test_report_header_says_full_batch_when_batch_size_is_none(results):  # T-17
+    cfg = SimpleNamespace(rounds=30, local_steps=5, learning_rate=0.1, batch_size=None)
+    head = render_report(results, 42, cfg).split("\n## ")[0]
+    assert "Batch size: full batch" in head and "Local steps per round: 5" in head
+
+
+def test_report_rejects_seeds_that_differ_between_case_studies(results):  # T-17
+    other = build_results(first_seed=43)[1]
+    with pytest.raises(ValueError, match="seeds"):
+        render_report([results[0], other, results[2]], 42, CFG)
+
+
+def test_report_rejects_seeds_that_do_not_start_at_the_seed(results):  # T-17
+    with pytest.raises(ValueError, match="seed 7"):
+        render_report(results, 7, CFG)
+    reordered = [dataclasses.replace(r, seeds=(43, 42, 44, 45, 46)) for r in results]
+    with pytest.raises(ValueError, match="seed 42"):
+        render_report(reordered, 42, CFG)
 
 
 def test_one_section_per_case_study_in_given_order(results):  # AC-07, T-17
@@ -82,11 +120,13 @@ def test_results_table_columns_rows_and_numbers(results):  # AC-03, AC-05, AC-06
     assert table[0] == "| Setting | Strategy | Acc both | Acc only A | Acc only B |"
     assert re.fullmatch(r"\|(?: ?-+ ?\|){5}", table[1])
     rows = [[c.strip() for c in l.strip("|").split("|")] for l in table[2:]]
+    assert len(rows) == 8  # one row per setting and strategy, not per seed
     assert [(r[0], r[1]) for r in rows] == [
         (s, n) for s in ("IID", "mild", "strong", "extreme") for n in ("FedAvg", "Modality-aware")
     ]
-    assert rows[0][2:] == ["0.850", "0.650", "0.670"]  # IID FedAvg: 0.85, 0.85-0.2, 0.85-0.18
-    assert rows[1][2:] == ["0.840", "0.640", "0.660"]
+    sd = f"{SD:.3f}"
+    assert rows[0][2:] == [f"0.850 ± {sd}", f"0.650 ± {sd}", f"0.670 ± {sd}"]  # IID FedAvg: round-30 mean ± std
+    assert rows[1][2:] == [f"0.840 ± {sd}", f"0.640 ± {sd}", f"0.660 ± {sd}"]
     noisy = [l for l in sections(report)[2].split("\n") if l.startswith("| 75%")]
     assert len(noisy) == 2
 
@@ -116,21 +156,24 @@ def test_report_has_no_volatile_content(results):  # T-14
     assert report.endswith("\n") and not report.endswith("\n\n")
 
 
-def test_report_numbers_use_three_decimals(results):  # T-14
+def test_report_numbers_use_three_decimals_as_mean_plus_minus_std(results):  # T-14, T-18
     report = render_report(results, 42, CFG)
     for section in sections(report):
+        cells = 0
         for line in section.split("\n"):
             if line.startswith("| ") and not line.startswith("| Setting") and not line.startswith("| -"):
                 for cell in line.strip("|").split("|")[2:]:
-                    assert re.fullmatch(r"\d\.\d{3}", cell.strip())
+                    assert re.fullmatch(r"\d\.\d{3} ± \d\.\d{3}", cell.strip())
+                    cells += 1
+        assert cells >= 6
 
 
 def test_report_is_deterministic(results):  # AC-02
     assert render_report(results, 42, CFG) == render_report(results, 42, CFG)
 
 
-def test_report_changes_with_seed(results):
-    assert "Seed: 7" in render_report(results, 7, CFG)
+def test_report_changes_with_seed():
+    assert "Seeds: 7, 8, 9, 10, 11" in render_report(build_results(first_seed=7), 7, CFG)
 
 
 # --- write_outputs (T-15) ---------------------------------------------------
@@ -149,17 +192,21 @@ def test_write_outputs_creates_report_csvs_and_pngs(tmp_path: Path, results):  #
         assert (out / f"{r.key}.png").read_bytes().startswith(PNG_MAGIC)
 
 
-def test_csv_per_case_study_has_30_rounds_per_setting_and_strategy(tmp_path: Path, results):  # AC-08
+def test_csv_per_case_study_has_30_rounds_per_setting_strategy_and_seed(tmp_path: Path, results):  # AC-08
     write_outputs(results, tmp_path, 42, CFG)
     for result in results:
         with open(tmp_path / f"{result.key}.csv", newline="") as handle:
             rows = list(csv.DictReader(handle))
         assert tuple(rows[0].keys()) == CSV_COLUMNS
-        assert len(rows) == len(result.settings) * 2 * 30
+        assert len(rows) == len(result.settings) * 2 * 5 * 30
         for setting in result.settings:
             for strategy in STRATEGIES:
-                rounds = [int(r["round"]) for r in rows if r["setting"] == setting and r["strategy"] == strategy]
-                assert rounds == list(range(1, 31))
+                for seed in result.seeds:
+                    rounds = [
+                        int(r["round"]) for r in rows
+                        if (r["setting"], r["strategy"], int(r["seed"])) == (setting, strategy, seed)
+                    ]
+                    assert rounds == list(range(1, 31))
 
 
 def test_write_outputs_twice_into_two_folders_is_byte_identical(tmp_path: Path, results):  # AC-02
@@ -203,3 +250,14 @@ def test_write_outputs_reports_unwritable_out_dir(tmp_path: Path, results):  # T
     blocker.write_text("x")
     with pytest.raises(OSError):
         write_outputs(results, blocker / "sub", 42, CFG)
+
+
+def test_write_outputs_writes_nothing_when_seeds_do_not_pair(tmp_path: Path, results):  # T-17, T-32
+    other = build_results(first_seed=43)[1]
+    with pytest.raises(ValueError, match="seeds"):
+        write_outputs([results[0], other], tmp_path / "out", 42, CFG)
+    assert not (tmp_path / "out").exists()
+    holey = dataclasses.replace(results[1], records=tuple(r for r in results[1].records if r.seed != 44))
+    with pytest.raises(ValueError, match="seed 44"):
+        write_outputs([results[0], holey], tmp_path / "out", 42, CFG)
+    assert not (tmp_path / "out").exists()
