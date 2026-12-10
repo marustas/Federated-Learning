@@ -227,16 +227,16 @@ def _same(a: float, b: float) -> bool:
     return round(abs(a - b), 9) < _TIE_THRESHOLD
 
 
-def _fused_vs_best_single(record: RoundRecord) -> str:
-    best = max(record.acc_only_a, record.acc_only_b)
-    best_name = "only A" if record.acc_only_a >= record.acc_only_b else "only B"
-    if _same(record.acc_both, best):
+def _fused_vs_best_single(stats: FinalStats) -> str:
+    best = max(stats.acc_only_a_mean, stats.acc_only_b_mean)
+    best_name = "only A" if stats.acc_only_a_mean >= stats.acc_only_b_mean else "only B"
+    if _same(stats.acc_both_mean, best):
         relation = "about level with"
     else:
-        gap = abs(record.acc_both - best)
-        relation = f"{gap:.3f} {'above' if record.acc_both > best else 'below'}"
+        gap = abs(stats.acc_both_mean - best)
+        relation = f"{gap:.3f} {'above' if stats.acc_both_mean > best else 'below'}"
     return (
-        f"{STRATEGY_NAMES[record.strategy]} scores {record.acc_both:.3f} with both "
+        f"{STRATEGY_NAMES[stats.strategy]} scores {stats.acc_both_mean:.3f} with both "
         f"modalities, {relation} its best single modality ({best:.3f}, {best_name})"
     )
 
@@ -247,68 +247,87 @@ def _change(first: float, last: float) -> str:
     return "rises" if last > first else "falls"
 
 
-def _leader_sentence(fed: float, mod: float, metric: str, prefix: str) -> str:
-    fed_name, mod_name = STRATEGY_NAMES["fedavg"], STRATEGY_NAMES["modality_aware"]
-    if _same(fed, mod):
-        body = f"{fed_name} and {mod_name} score about the same on {metric} ({fed:.3f} vs {mod:.3f})"
-    elif fed > mod:
-        body = f"{fed_name} is ahead of {mod_name} on {metric} ({fed:.3f} vs {mod:.3f})"
-    else:
-        body = f"{mod_name} is ahead of {fed_name} on {metric} ({mod:.3f} vs {fed:.3f})"
-    return prefix + body
+def _sweep_change(result: CaseStudyResult, stats: list[FinalStats], strategy: str) -> str:
+    means = [s.acc_both_mean for s in stats if s.strategy == strategy]
+    first, last = means[0], means[-1]
+    detail = f"{first:.3f} to {last:.3f}"
+    lowest = min(range(len(means)), key=lambda i: (round(means[i], 9), i))
+    if 0 < lowest < len(means) - 1:
+        detail += f", lowest {means[lowest]:.3f} at the {result.settings[lowest]} setting"
+    return f"{_change(first, last)} for {STRATEGY_NAMES[strategy]} ({detail})"
 
 
-def _single_modality_clauses(fed: RoundRecord, mod: RoundRecord) -> list[str]:
-    clauses = []
-    for label, f, m in (
-        ("only A", fed.acc_only_a, mod.acc_only_a),
-        ("only B", fed.acc_only_b, mod.acc_only_b),
-    ):
-        if _same(f, m):
-            continue
-        if f > m:
-            clauses.append(f"{STRATEGY_NAMES['fedavg']} is ahead on {label} ({f:.3f} vs {m:.3f})")
-        else:
-            clauses.append(
-                f"{STRATEGY_NAMES['modality_aware']} is ahead on {label} ({m:.3f} vs {f:.3f})"
-            )
-    return clauses
+def _mean_std_text(mean: float, std: float) -> str:
+    return f"{mean:.3f} ± {std:.3f}"
+
+
+def _gap_evidence(gap: PairedGap) -> str:
+    relation = ">" if gap.leader else "<="
+    return f"mean paired gap {abs(gap.mean_gap):.3f} {relation} 2 × SE {2 * gap.se:.3f}"
+
+
+def _largest_gap_setting(result: CaseStudyResult) -> str:
+    """Setting with the largest |paired acc-both gap|; ties go to the earlier setting (T-34)."""
+    gaps = [(round(abs(paired_gap(result, s, "acc_both").mean_gap), 9), s) for s in result.settings]
+    best = max(g for g, _ in gaps)
+    return next(s for g, s in gaps if g == best)
 
 
 def write_finding(result: CaseStudyResult) -> str:
-    """Generate the 2-3 sentence finding from round-30 numbers only (T-19)."""
-    finals = final_records(result)
-    by_cell = {(r.setting, r.strategy): r for r in finals}
+    """Generate the 2-3 sentence finding from round-30 seed statistics only (T-19, T-34)."""
+    stats = final_stats(result)  # validates seeds and rounds before any wording
+    by_cell = {(s.setting, s.strategy): s for s in stats}
     sweep = result.plot_kind == "sweep"
     if sweep and len(result.settings) < 2:
         raise ValueError("a sweep needs at least two settings to describe a change")
+    n = len(result.seeds)
+    fed_name, mod_name = STRATEGY_NAMES["fedavg"], STRATEGY_NAMES["modality_aware"]
 
-    first, last = result.settings[0], result.settings[-1]
-    compare_at = last if sweep else first
-    fed = by_cell[(compare_at, "fedavg")]
-    mod = by_cell[(compare_at, "modality_aware")]
-    sentences: list[str] = []
     if sweep:
-        parts = []
-        for strategy in STRATEGY_ORDER:
-            a = by_cell[(first, strategy)].acc_both
-            b = by_cell[(last, strategy)].acc_both
-            parts.append(
-                f"{_change(a, b)} for {STRATEGY_NAMES[strategy]} ({a:.3f} to {b:.3f})"
-            )
-        sentences.append(
-            f"From the {first} to the {last} setting, acc both {parts[0]} and {parts[1]}"
+        first, last = result.settings[0], result.settings[-1]
+        parts = [_sweep_change(result, stats, strategy) for strategy in STRATEGY_ORDER]
+        first_sentence = (
+            f"From the {first} to the {last} setting, mean acc both {parts[0]} and {parts[1]}"
         )
-        prefix = f"At the {last} setting, "
     else:
-        sentences.append(
-            f"At round {finals[0].round}, {_fused_vs_best_single(fed)}; "
+        last_round = max(r.round for r in result.records)
+        fed, mod = (by_cell[(result.settings[0], s)] for s in STRATEGY_ORDER)
+        first_sentence = (
+            f"At round {last_round} (mean over {n} seeds), {_fused_vs_best_single(fed)}; "
             f"{_fused_vs_best_single(mod)}"
         )
-        prefix = ""
 
-    sentences.append(_leader_sentence(fed.acc_both, mod.acc_both, "acc both", prefix))
-    clauses = _single_modality_clauses(fed, mod)
+    setting = _largest_gap_setting(result)
+    fed, mod = by_cell[(setting, "fedavg")], by_cell[(setting, "modality_aware")]
+    gap = paired_gap(result, setting, "acc_both")
+    fed_text = _mean_std_text(fed.acc_both_mean, fed.acc_both_std)
+    mod_text = _mean_std_text(mod.acc_both_mean, mod.acc_both_std)
+    if gap.leader == "fedavg":
+        verdict = f"{fed_name} is ahead of {mod_name} ({fed_text} vs {mod_text}"
+    elif gap.leader == "modality_aware":
+        verdict = f"{mod_name} is ahead of {fed_name} ({mod_text} vs {fed_text}"
+    else:
+        verdict = f"{fed_name} and {mod_name} are about the same ({fed_text} vs {mod_text}"
+    second_sentence = (
+        f"The largest strategy gap on acc both is at the {setting} setting: {verdict}; "
+        f"{_gap_evidence(gap)} over {n} seeds)"
+    )
+
+    sentences = [first_sentence, second_sentence]
+    clauses = []
+    for label, metric in (("only A", "acc_only_a"), ("only B", "acc_only_b")):
+        single = paired_gap(result, setting, metric)
+        if single.leader is None:
+            continue
+        ahead, other = (
+            (fed, mod) if single.leader == "fedavg" else (mod, fed)
+        )
+        ahead_text = _mean_std_text(getattr(ahead, f"{metric}_mean"), getattr(ahead, f"{metric}_std"))
+        other_text = _mean_std_text(getattr(other, f"{metric}_mean"), getattr(other, f"{metric}_std"))
+        clauses.append(
+            f"{STRATEGY_NAMES[single.leader]} is ahead on {label} "
+            f"({ahead_text} vs {other_text}; {_gap_evidence(single)})"
+        )
     if clauses:
-        sentences.append(prefix + " and ".join(clauses))
+        sentences.append(f"At the {setting} setting, " + " and ".join(clauses))
     return ". ".join(sentences) + "."

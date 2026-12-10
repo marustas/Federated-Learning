@@ -16,6 +16,7 @@ from mmfl.results import (
     final_records,
     final_stats,
     paired_gap,
+    write_finding,
     write_csv,
 )
 
@@ -85,23 +86,38 @@ def shifted(base: dict[int, Triple], d_both=0.0, d_a=0.0, d_b=0.0, jitter=(0.0,)
     }
 
 
-def missing(fed=(0.857, 0.652, 0.677), mod=None, jitter=(0.0,) * 5, d_both=-0.007) -> CaseStudyResult:
-    """Missing modalities; modality-aware = FedAvg shifted by d_both on acc both unless `mod` given."""
+J = (0.002, -0.002, 0.001, -0.001, 0.0)  # per-seed jitter of the gap (sums to 0)
+
+
+def pair_cells(fed: Triple, mod: Triple, jitter=J) -> tuple[dict[int, Triple], dict[int, Triple]]:
+    """FedAvg cell and a modality-aware cell paired with it: per-seed gap = mean gap + jitter."""
     fed_cell = cell(*fed)
-    mod_cell = cell(*mod) if mod is not None else shifted(fed_cell, d_both, -0.012, -0.007, jitter)
+    mod_cell = shifted(fed_cell, mod[0] - fed[0], mod[1] - fed[1], mod[2] - fed[2], jitter)
+    return fed_cell, mod_cell
+
+
+def missing(fed=(0.857, 0.652, 0.677), mod=None, jitter=J) -> CaseStudyResult:
+    """Missing modalities; `mod` defaults to FedAvg minus (0.007, 0.012, 0.007)."""
+    mod = mod if mod is not None else (fed[0] - 0.007, fed[1] - 0.012, fed[2] - 0.007)
+    fed_cell, mod_cell = pair_cells(fed, mod, jitter)
     return make_result({("baseline", "fedavg"): fed_cell, ("baseline", "modality_aware"): mod_cell})
+
+
+def sweep_of(settings: tuple[str, ...], fed: list[Triple], mod: list[Triple], jitter=J) -> CaseStudyResult:
+    """Sweep over `settings`: per setting a FedAvg triple and a paired modality-aware triple."""
+    finals = {}
+    for setting, f, m in zip(settings, fed, mod):
+        finals[(setting, "fedavg")], finals[(setting, "modality_aware")] = pair_cells(f, m, jitter)
+    return make_result(finals, settings, "sweep", "non_iid_labels", "Non-IID labels")
 
 
 def sweep(first_fed, last_fed, first_mod, last_mod, a=(0.6, 0.6), b=(0.6, 0.6)) -> CaseStudyResult:
     """Two-setting sweep; a/b are (fedavg, modality_aware) only-A / only-B at the last setting."""
-    settings = ("IID", "extreme")
-    finals = {
-        ("IID", "fedavg"): cell(first_fed),
-        ("IID", "modality_aware"): cell(first_mod),
-        ("extreme", "fedavg"): cell(last_fed, a[0], b[0]),
-        ("extreme", "modality_aware"): cell(last_mod, a[1], b[1]),
-    }
-    return make_result(finals, settings, "sweep", "non_iid_labels", "Non-IID labels")
+    return sweep_of(
+        ("IID", "extreme"),
+        [(first_fed, 0.6, 0.6), (last_fed, a[0], b[0])],
+        [(first_mod, 0.6, 0.6), (last_mod, a[1], b[1])],
+    )
 
 
 def test_csv_columns_are_the_contract():  # AC-08
@@ -403,3 +419,196 @@ def test_paired_gap_uses_round_30_and_reject_missing_seed():  # T-33, T-32
     holey = dataclasses.replace(result, records=tuple(r for r in result.records if r.seed != 45))
     with pytest.raises(ValueError, match="seed 45"):
         paired_gap(holey, "baseline", "acc_both")
+
+
+# --- write_finding (T-19, T-33, T-34) ----------------------------------------
+
+
+def sentences(text: str) -> list[str]:
+    return [t for t in text.replace("\n", " ").split(". ") if t]
+
+
+def std_of(base: float, gap: float = 0.0, jitter=(0.0,) * 5) -> float:
+    return statistics.stdev([base + o + gap + j for o, j in zip(OFFSETS, jitter)])
+
+
+def test_finding_missing_modalities_is_2_to_3_sentences_with_the_numbers():  # AC-07
+    text = write_finding(missing())
+    assert 2 <= len(sentences(text)) <= 3
+    for number in ("0.857", "0.677", "0.850", "0.670"):
+        assert number in text
+    assert "0.180 above" in text  # FedAvg: 0.857 fused vs 0.677 best single
+    assert "0.180 above" in text and "over 5 seeds" in text
+
+
+def test_finding_names_the_largest_gap_setting_with_std_gap_and_two_se():  # AC-07, T-34
+    text = write_finding(missing())
+    fed_std, mod_std = std_of(0.857), std_of(0.850, jitter=J)
+    se2 = 2 * statistics.stdev([-0.007 + j for j in J]) / math.sqrt(5)
+    assert (
+        "The largest strategy gap on acc both is at the baseline setting: "
+        f"FedAvg is ahead of Modality-aware (0.857 ± {fed_std:.3f} vs 0.850 ± {mod_std:.3f}; "
+        f"mean paired gap 0.007 > 2 × SE {se2:.3f} over 5 seeds)"
+    ) in text
+
+
+def test_finding_modality_aware_ahead_names_it_first():  # T-33
+    text = write_finding(missing(fed=(0.780, 0.6, 0.6), mod=(0.800, 0.6, 0.6)))
+    assert "Modality-aware is ahead of FedAvg (0.800 ± " in text
+    assert "FedAvg is ahead" not in text
+
+
+def test_finding_about_the_same_when_the_gap_does_not_hold_across_seeds():  # OQ-6, T-33
+    # mean gap +0.005 but per-seed gaps swing by +-0.02: not more than 2 x SE
+    text = write_finding(missing(fed=(0.790, 0.6, 0.6), mod=(0.795, 0.6, 0.6), jitter=(0.02, -0.02, 0.02, -0.02, 0.0)))
+    assert "FedAvg and Modality-aware are about the same (0.790 ± " in text
+    assert "mean paired gap 0.005 <= 2 × SE " in text
+    assert "ahead" not in text
+
+
+def test_finding_a_one_point_gap_is_ahead_when_it_holds_across_seeds():  # T-33
+    text = write_finding(missing(fed=(0.800, 0.6, 0.6), mod=(0.790, 0.6, 0.6)))
+    assert "FedAvg is ahead of Modality-aware (0.800 ± " in text
+    assert "about the same" not in text
+
+
+def test_finding_a_sub_threshold_gap_can_still_be_ahead_across_seeds():  # T-19: 0.01 is not used
+    text = write_finding(missing(fed=(0.800, 0.6, 0.6), mod=(0.797, 0.6, 0.6), jitter=(0.0004, -0.0004, 0.0002, -0.0002, 0.0)))
+    assert "FedAvg is ahead of Modality-aware" in text
+
+
+def test_finding_missing_modalities_when_fused_is_not_better():  # honest wording
+    text = write_finding(missing(fed=(0.60, 0.70, 0.65), mod=(0.700, 0.70, 0.65)))
+    assert "0.100 below" in text  # FedAvg: 0.60 fused vs 0.70 best single
+    assert "about level with" in text  # Modality-aware: 0.700 vs 0.70
+    assert "0.857" not in text
+
+
+def test_finding_level_with_best_single_uses_the_one_point_threshold():
+    text = write_finding(missing(fed=(0.705, 0.70, 0.65), mod=(0.705, 0.70, 0.65)))
+    assert text.count("about level with") == 2
+    below = write_finding(missing(fed=(0.690, 0.70, 0.65), mod=(0.690, 0.70, 0.65)))
+    assert "0.010 below" in below and "about level with" not in below
+
+
+def test_finding_single_modality_clause_only_for_a_metric_with_a_leader():  # T-19 (3)
+    quiet = write_finding(missing(fed=(0.8, 0.600, 0.600), mod=(0.8, 0.605, 0.595), jitter=(0.02, -0.02, 0.02, -0.02, 0.0)))
+    assert len(sentences(quiet)) == 2
+    loud = write_finding(missing(fed=(0.8, 0.600, 0.600), mod=(0.8, 0.620, 0.600)))
+    assert len(sentences(loud)) == 3
+    assert "At the baseline setting, Modality-aware is ahead on only A (0.620 ± " in loud
+    assert "only B" not in loud
+
+
+def test_finding_single_modality_clauses_name_both_when_both_have_a_leader():
+    text = write_finding(missing(fed=(0.8, 0.600, 0.650), mod=(0.8, 0.620, 0.620)))
+    assert "Modality-aware is ahead on only A (0.620 ± " in text
+    assert "FedAvg is ahead on only B (0.650 ± " in text
+    assert "mean paired gap 0.020 > 2 × SE" in text and "mean paired gap 0.030 > 2 × SE" in text
+    assert len(sentences(text)) == 3
+
+
+def test_finding_sweep_reports_change_per_strategy():  # T-19 (1)
+    text = write_finding(sweep(0.900, 0.700, 0.880, 0.720))
+    assert 2 <= len(sentences(text)) <= 3
+    assert "From the IID to the extreme setting, mean acc both falls for FedAvg (0.900 to 0.700)" in text
+    assert "falls for Modality-aware (0.880 to 0.720)" in text
+
+
+def test_finding_sweep_rise_and_flat():
+    text = write_finding(sweep(0.700, 0.800, 0.700, 0.705))
+    assert "rises for FedAvg (0.700 to 0.800)" in text
+    assert "stays about the same for Modality-aware (0.700 to 0.705)" in text
+
+
+SETTINGS4 = ("IID", "mild", "strong", "extreme")
+
+
+def test_finding_sweep_names_the_lowest_setting_when_it_is_in_the_middle():  # T-19 (1)
+    fed = [(0.90, 0.6, 0.6), (0.80, 0.6, 0.6), (0.65, 0.6, 0.6), (0.75, 0.6, 0.6)]
+    mod = [(0.90, 0.6, 0.6), (0.82, 0.6, 0.6), (0.70, 0.6, 0.6), (0.60, 0.6, 0.6)]
+    text = write_finding(sweep_of(SETTINGS4, fed, mod))
+    assert "falls for FedAvg (0.900 to 0.750, lowest 0.650 at the strong setting)" in text
+    assert "falls for Modality-aware (0.900 to 0.600)" in text  # lowest is the last: not named
+    assert text.count("lowest") == 1
+
+
+def test_finding_sweep_does_not_name_a_lowest_setting_at_either_end():
+    fed = [(0.90, 0.6, 0.6), (0.80, 0.6, 0.6), (0.75, 0.6, 0.6), (0.70, 0.6, 0.6)]
+    assert "lowest" not in write_finding(sweep_of(SETTINGS4, fed, fed))
+
+
+def test_finding_picks_the_setting_with_the_largest_gap_not_the_last():  # T-34
+    fed = [(0.90, 0.6, 0.6), (0.80, 0.6, 0.6), (0.70, 0.6, 0.6), (0.60, 0.6, 0.6)]
+    mod = [(0.901, 0.6, 0.6), (0.80, 0.6, 0.6), (0.75, 0.6, 0.6), (0.605, 0.6, 0.6)]
+    text = write_finding(sweep_of(SETTINGS4, fed, mod))
+    assert "The largest strategy gap on acc both is at the strong setting: Modality-aware is ahead of FedAvg" in text
+    assert "mean paired gap 0.050 > 2 × SE" in text
+
+
+def test_finding_largest_gap_is_by_absolute_value():  # T-34
+    fed = [(0.90, 0.6, 0.6), (0.80, 0.6, 0.6), (0.70, 0.6, 0.6), (0.60, 0.6, 0.6)]
+    mod = [(0.91, 0.6, 0.6), (0.80, 0.6, 0.6), (0.70, 0.6, 0.6), (0.54, 0.6, 0.6)]
+    text = write_finding(sweep_of(SETTINGS4, fed, mod))
+    assert "at the extreme setting: FedAvg is ahead of Modality-aware" in text
+
+
+def test_finding_largest_gap_ties_go_to_the_earlier_setting():  # T-34
+    fed = [(0.90, 0.6, 0.6), (0.80, 0.6, 0.6)]
+    mod = [(0.91, 0.6, 0.6), (0.79, 0.6, 0.6)]  # gaps +0.01 and -0.01
+    text = write_finding(sweep_of(("IID", "extreme"), fed, mod))
+    assert "gap on acc both is at the IID setting: Modality-aware is ahead" in text
+
+
+def test_finding_single_modality_sentence_is_only_at_the_largest_gap_setting():  # T-19 (3)
+    fed = [(0.90, 0.6, 0.6), (0.70, 0.60, 0.6)]
+    far = [(0.90, 0.6, 0.6), (0.62, 0.65, 0.6)]  # largest acc-both gap at extreme; only A also differs
+    near = [(0.84, 0.6, 0.6), (0.70, 0.65, 0.6)]  # largest acc-both gap at IID; only A differs at extreme
+    at_extreme = write_finding(sweep_of(("IID", "extreme"), fed, far))
+    assert "gap on acc both is at the extreme setting" in at_extreme
+    assert "At the extreme setting, FedAvg is ahead on only A" not in at_extreme
+    assert "At the extreme setting, Modality-aware is ahead on only A (0.650 ± " in at_extreme
+    at_iid = write_finding(sweep_of(("IID", "extreme"), fed, near))
+    assert "gap on acc both is at the IID setting" in at_iid
+    assert "only A" not in at_iid and len(sentences(at_iid)) == 2
+
+
+def test_finding_never_calls_a_winner_the_seed_pairs_do_not_support():  # OQ-6, T-33
+    # Means differ by 0.017 (the old 0.01 rule would call FedAvg ahead) but the pairs disagree.
+    text = write_finding(
+        missing(fed=(0.777, 0.6, 0.6), mod=(0.760, 0.6, 0.6), jitter=(0.05, -0.05, 0.04, -0.04, 0.0))
+    )
+    assert "ahead" not in text and "about the same" in text
+
+
+def test_finding_sweep_needs_two_settings():
+    one = make_result(
+        {("x", "fedavg"): cell(0.5), ("x", "modality_aware"): cell(0.5)},
+        settings=("x",), plot_kind="sweep",
+    )
+    with pytest.raises(ValueError, match="sweep"):
+        write_finding(one)
+
+
+def test_finding_is_deterministic_and_rejects_unpaired_results():
+    assert write_finding(missing()) == write_finding(missing())
+    result = missing()
+    holey = dataclasses.replace(result, records=tuple(r for r in result.records if r.seed != 44))
+    with pytest.raises(ValueError, match="seed 44"):
+        write_finding(holey)
+
+
+def test_results_module_imports_only_the_standard_library():  # architecture DTO note, T-13
+    import ast
+    import sys
+
+    import mmfl.results as module
+
+    tree = ast.parse(Path(module.__file__).read_text())
+    roots = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            roots.update(a.name.split(".")[0] for a in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            roots.add(node.module.split(".")[0])
+    assert roots <= set(sys.stdlib_module_names), roots
